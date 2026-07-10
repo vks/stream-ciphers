@@ -42,6 +42,22 @@ findings. We would like to thank [MobileCoin] for funding the audit.
 All implementations contained in the crate (along with the underlying ChaCha20
 stream cipher itself) are designed to execute in constant time.
 
+### RNGs and forward secrecy
+
+The `rng` feature provides two families of ChaCha-based CSPRNGs:
+
+- `ChaCha8Rng` / `ChaCha12Rng` / `ChaCha20Rng` are **seekable** counter-mode
+  generators (`set_word_pos`, `get_seed`, state (de)serialization). They do **not**
+  provide forward secrecy: anyone who learns the state can reproduce all past and
+  future output.
+- `ChaCha8RngFke` / `ChaCha12RngFke` / `ChaCha20RngFke` implement D. J. Bernstein's
+  [fast-key-erasure] construction. On every refill they overwrite their key with
+  fresh keystream, so a compromise of the state cannot reconstruct output produced
+  before that point (backtracking resistance / forward secrecy). They are not
+  seekable and provide no state serialization. Note this gives forward secrecy
+  only, **not** prediction resistance — reseed from a fresh entropy source if you
+  need the latter.
+
 ## Examples
 
 ```rust
@@ -143,3 +159,4 @@ dual licensed as above, without any additional terms or conditions.
 [RustCrypto/AEADs]: https://github.com/RustCrypto/AEADs
 [NCC-AUDIT]: https://web.archive.org/web/20240108154854/https://research.nccgroup.com/wp-content/uploads/2020/02/NCC_Group_MobileCoin_RustCrypto_AESGCM_ChaCha20Poly1305_Implementation_Review_2020-02-12_v1.0.pdf
 [MobileCoin]: https://www.mobilecoin.com/
+[fast-key-erasure]: https://blog.cr.yp.to/20170723-random.html
