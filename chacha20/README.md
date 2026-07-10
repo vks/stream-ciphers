@@ -53,10 +53,14 @@ The `rng` feature provides two families of ChaCha-based CSPRNGs:
 - `ChaCha8RngFke` / `ChaCha12RngFke` / `ChaCha20RngFke` implement D. J. Bernstein's
   [fast-key-erasure] construction. On every refill they overwrite their key with
   fresh keystream, so a compromise of the state cannot reconstruct output produced
-  before that point (backtracking resistance / forward secrecy). They are not
-  seekable and provide no state serialization. Note this gives forward secrecy
-  only, **not** prediction resistance — reseed from a fresh entropy source if you
-  need the latter.
+  before that point (backtracking resistance / forward secrecy). They remain fully
+  deterministic — `serialize_state`/`deserialize_state` snapshot the current state
+  for exact resumption, and `skip` advances the stream forward — but the original
+  seed cannot be recovered and seeking *backward* is impossible (the keys that
+  produced earlier output have been erased). Note this gives forward secrecy only,
+  **not** prediction resistance — reseed from a fresh entropy source if you need the
+  latter. A serialized blob is secret key material: leaking it lets an attacker
+  compute all *future* output, though already-consumed output stays protected.
 
 ## Examples
 

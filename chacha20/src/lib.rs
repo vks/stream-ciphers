@@ -33,7 +33,7 @@ pub use rand_core;
 #[cfg(feature = "rng")]
 pub use rng::{ChaCha8Rng, ChaCha12Rng, ChaCha20Rng, Seed, SerializedRngState};
 #[cfg(feature = "rng")]
-pub use rng_fke::{ChaCha8RngFke, ChaCha12RngFke, ChaCha20RngFke};
+pub use rng_fke::{ChaCha8RngFke, ChaCha12RngFke, ChaCha20RngFke, SerializedFkeState};
 #[cfg(feature = "xchacha")]
 pub use xchacha::{XChaCha8, XChaCha12, XChaCha20, XNonce, hchacha};
 

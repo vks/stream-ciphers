@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (gated on the `rng` feature) providing forward secrecy: the key is erased and
   replaced from fresh keystream on every refill, so past output cannot be
   reconstructed from a later compromise of the RNG state
+- `serialize_state`/`deserialize_state` (and the `SerializedFkeState` type) for exact
+  resumption of the fast-key-erasure RNGs, plus a forward-only `skip` method
 
 ## 0.10.1 (2026-06-24)
 ### Added

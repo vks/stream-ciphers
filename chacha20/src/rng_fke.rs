@@ -16,9 +16,13 @@
 //! refill, so an attacker who learns the current state can compute all future
 //! output. Reseed from a fresh entropy source if prediction resistance is needed.
 //!
-//! These generators are deliberately *not* seekable and expose no seed/state
-//! serialization, since those operations are fundamentally incompatible with
-//! erasing the key on every refill.
+//! These generators are fully deterministic, so [`serialize_state`] snapshots the
+//! current state for exact resume and [`skip`] advances the stream forward. What is
+//! *not* possible is recovering the original seed (erased on the first refill) or
+//! seeking *backward* to an earlier position (the keys that produced it are gone).
+//!
+//! [`serialize_state`]: ChaCha20RngFke::serialize_state
+//! [`skip`]: ChaCha20RngFke::skip
 
 use core::fmt;
 
@@ -36,6 +40,19 @@ use crate::{
 /// Number of leading buffer words reserved on each refill to form the next key
 /// (256-bit key = 8 × 32-bit words). These words are never handed to the caller.
 const KEY_WORDS: usize = 8;
+
+/// Number of output words buffered per refill (after the reserved key words).
+const OUTPUT_WORDS: usize = BUFFER_SIZE - KEY_WORDS;
+
+/// Serialized state of a fast-key-erasure RNG.
+///
+/// Layout (all little-endian): `current_key (32 bytes) ‖ cursor (1 byte) ‖ buffered
+/// output (`OUTPUT_WORDS` × 4 = 224 bytes)`. It holds the current, already-ratcheted
+/// key and the not-yet-emitted buffered output — never the original seed nor any
+/// already-returned output. The format is identical across round variants and carries
+/// no variant tag, so it is the caller's responsibility to deserialize into the same
+/// `ChaCha{8,12,20}RngFke` type it was produced by.
+pub type SerializedFkeState = [u8; 32 + 1 + OUTPUT_WORDS * 4];
 
 /// Overwrite a buffer word with zero using a volatile write.
 ///
@@ -136,6 +153,90 @@ macro_rules! impl_chacha_rng_fke {
                     self.pos += 1;
                     read += n;
                 }
+            }
+
+            /// Advance the output stream forward by `words` 32-bit words, discarding
+            /// (and erasing) them.
+            ///
+            /// Seeking is **forward-only**: the key ratchet is one-directional, so there
+            /// is no way to seek backward. The cost is inherently proportional to
+            /// `words / 56` ChaCha block generations — each 56-word epoch must be
+            /// ratcheted through in sequence — so skipping far ahead is not a cheap jump.
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "`take` is bounded by `BUFFER_SIZE - pos`, so it fits in usize"
+            )]
+            pub fn skip(&mut self, words: u64) {
+                let mut remaining = words;
+                while remaining > 0 {
+                    if self.pos >= BUFFER_SIZE {
+                        self.refill();
+                    }
+                    let avail = (BUFFER_SIZE - self.pos) as u64;
+                    let take = core::cmp::min(remaining, avail) as usize;
+                    for slot in &mut self.buffer[self.pos..self.pos + take] {
+                        erase_word(slot);
+                    }
+                    self.pos += take;
+                    remaining -= take as u64;
+                }
+            }
+
+            /// Serialize the current RNG state for exact resumption via
+            /// [`deserialize_state`](Self::deserialize_state).
+            ///
+            /// The blob captures the current (already-ratcheted) key and the
+            /// not-yet-emitted buffered output. It does **not** contain the original
+            /// seed or any already-returned output.
+            ///
+            /// # Warning
+            /// The serialized state is secret key material. Leaking it lets an attacker
+            /// compute all *future* output of this RNG — forward secrecy holds only up to
+            /// the moment of serialization — although already-consumed output stays
+            /// protected.
+            #[must_use]
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "`pos` is in `KEY_WORDS..=BUFFER_SIZE`, which fits in u8"
+            )]
+            pub fn serialize_state(&self) -> SerializedFkeState {
+                let mut out = [0u8; 32 + 1 + OUTPUT_WORDS * 4];
+                for (word, chunk) in
+                    self.core.state[4..12].iter().zip(out[..32].chunks_exact_mut(4))
+                {
+                    chunk.copy_from_slice(&word.to_le_bytes());
+                }
+                out[32] = self.pos as u8;
+                for (word, chunk) in
+                    self.buffer[KEY_WORDS..].iter().zip(out[33..].chunks_exact_mut(4))
+                {
+                    chunk.copy_from_slice(&word.to_le_bytes());
+                }
+                out
+            }
+
+            /// Reconstruct an RNG from state produced by
+            /// [`serialize_state`](Self::serialize_state).
+            ///
+            /// Subsequent output matches the serialized RNG exactly.
+            #[must_use]
+            pub fn deserialize_state(state: &SerializedFkeState) -> Self {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&state[..32]);
+                let pos = usize::from(state[32]);
+
+                let core = ChaChaCore::new_internal(&key, &[0u8; 8]);
+                let mut this = Self {
+                    core,
+                    buffer: [0u32; BUFFER_SIZE],
+                    pos,
+                };
+                for (word, chunk) in
+                    this.buffer[KEY_WORDS..].iter_mut().zip(state[33..].chunks_exact(4))
+                {
+                    *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+                this
             }
         }
 
@@ -271,5 +372,72 @@ mod tests {
         let slot = rng.pos;
         let _ = rng.next_u32();
         assert_eq!(rng.buffer[slot], 0, "returned word must be erased from the buffer");
+    }
+
+    /// Serialize/deserialize must resume the exact same output at any cursor position.
+    #[test]
+    fn serialize_roundtrip_resumes_exactly() {
+        // `advance` = words consumed before the snapshot; exercise just-refilled (0),
+        // mid-block (30), across a full epoch (56 -> just exhausted), and past it (100).
+        for advance in [0usize, 30, 56, 100] {
+            let mut rng = ChaCha20RngFke::from_seed([5u8; 32]);
+            for _ in 0..advance {
+                let _ = rng.next_u32();
+            }
+            let state = rng.serialize_state();
+            let mut restored = ChaCha20RngFke::deserialize_state(&state);
+
+            for i in 0..200 {
+                assert_eq!(
+                    rng.next_u32(),
+                    restored.next_u32(),
+                    "mismatch at word {i} after advancing {advance}"
+                );
+            }
+        }
+    }
+
+    /// A snapshot's buffered-output region must not contain already-returned output;
+    /// consumed slots are erased, so their serialized bytes are zero.
+    #[test]
+    fn serialized_state_hides_consumed_output() {
+        let mut rng = ChaCha20RngFke::from_seed([11u8; 32]);
+        for _ in 0..20 {
+            let _ = rng.next_u32();
+        }
+        let state = rng.serialize_state();
+        // pos is KEY_WORDS + 20; consumed output words occupy the first 20 buffered
+        // slots, i.e. bytes 33..33 + 20*4 of the blob, and must be zero.
+        let consumed = &state[33..33 + 20 * 4];
+        assert!(consumed.iter().all(|&b| b == 0), "consumed output leaked into the blob");
+    }
+
+    /// `skip(k)` must land on the same stream position as drawing and discarding `k`
+    /// words, including across refill boundaries.
+    #[test]
+    fn skip_matches_manual_draw() {
+        for k in [0u64, 5, 56, 57, 130] {
+            let mut skipped = ChaCha20RngFke::from_seed([13u8; 32]);
+            let mut drawn = ChaCha20RngFke::from_seed([13u8; 32]);
+            skipped.skip(k);
+            for _ in 0..k {
+                let _ = drawn.next_u32();
+            }
+            for _ in 0..64 {
+                assert_eq!(skipped.next_u32(), drawn.next_u32(), "diverged after skip({k})");
+            }
+        }
+    }
+
+    /// Serialization after a skip still round-trips.
+    #[test]
+    fn serialize_roundtrip_after_skip() {
+        let mut rng = ChaCha20RngFke::from_seed([17u8; 32]);
+        rng.skip(123);
+        let state = rng.serialize_state();
+        let mut restored = ChaCha20RngFke::deserialize_state(&state);
+        for _ in 0..100 {
+            assert_eq!(rng.next_u32(), restored.next_u32());
+        }
     }
 }
