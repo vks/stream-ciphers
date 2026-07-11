@@ -160,8 +160,9 @@ macro_rules! impl_chacha_rng_fke {
             ///
             /// Seeking is **forward-only**: the key ratchet is one-directional, so there
             /// is no way to seek backward. The cost is inherently proportional to
-            /// `words / 56` ChaCha block generations — each 56-word epoch must be
-            /// ratcheted through in sequence — so skipping far ahead is not a cheap jump.
+            /// `words / 56` refills (each refill is 4 ChaCha blocks) — every 56-word
+            /// epoch must be ratcheted through in sequence — so skipping far ahead is
+            /// not a cheap jump.
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "`take` is bounded by `BUFFER_SIZE - pos`, so it fits in usize"
@@ -218,14 +219,24 @@ macro_rules! impl_chacha_rng_fke {
             /// Reconstruct an RNG from state produced by
             /// [`serialize_state`](Self::serialize_state).
             ///
-            /// Subsequent output matches the serialized RNG exactly.
+            /// Subsequent output matches the serialized RNG exactly. The blob is
+            /// assumed to be authentic; deserializing a malformed blob is always
+            /// memory-safe and never panics, but the resulting output is otherwise
+            /// unspecified (the blob is secret key material — protect its integrity).
             #[must_use]
             pub fn deserialize_state(state: &SerializedFkeState) -> Self {
                 let mut key = [0u8; 32];
                 key.copy_from_slice(&state[..32]);
-                let pos = usize::from(state[32]);
+                // Clamp the cursor into its valid range. A corrupted `pos` byte must
+                // never let the RNG emit predictable output: `pos < KEY_WORDS` would
+                // otherwise serve the zeroed key region, and `pos > BUFFER_SIZE` would
+                // read out of the served range. Clamping resumes from the block start
+                // or forces an immediate refill instead.
+                let pos = usize::from(state[32]).clamp(KEY_WORDS, BUFFER_SIZE);
 
                 let core = ChaChaCore::new_internal(&key, &[0u8; 8]);
+                #[cfg(feature = "zeroize")]
+                key.zeroize();
                 let mut this = Self {
                     core,
                     buffer: [0u32; BUFFER_SIZE],
@@ -439,5 +450,111 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(rng.next_u32(), restored.next_u32());
         }
+    }
+
+    /// Pin the construction against the independently-tested (RFC known-answer,
+    /// cross-backend) `ChaCha20Rng` keystream. The first fast-key-erasure epoch must
+    /// equal keystream words `KEY_WORDS..BUFFER_SIZE` under the seed, and the second
+    /// epoch must equal the same range under a key taken from the first block's words
+    /// `0..KEY_WORDS`. This would catch a ratchet-ordering, counter-reset, or
+    /// word-index regression that instance-vs-instance tests cannot.
+    #[test]
+    fn matches_chacha20rng_reference() {
+        use crate::ChaCha20Rng;
+
+        let seed = [0x24u8; 32];
+
+        // Block-set produced from the seed at counter 0 / nonce 0 — the same core the
+        // FKE RNG uses. `ChaCha20Rng::next_u32` yields the keystream words in order.
+        let mut reference = ChaCha20Rng::from_seed(seed);
+        let mut ks0 = [0u32; BUFFER_SIZE];
+        for w in &mut ks0 {
+            *w = reference.next_u32();
+        }
+
+        let mut fke = ChaCha20RngFke::from_seed(seed);
+        for &expected in &ks0[KEY_WORDS..] {
+            assert_eq!(fke.next_u32(), expected, "first epoch must be keystream[8..64]");
+        }
+
+        // Second epoch: key = first block's words 0..KEY_WORDS, little-endian.
+        let mut key = [0u8; 32];
+        for (chunk, word) in key.chunks_exact_mut(4).zip(&ks0[..KEY_WORDS]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let mut reference2 = ChaCha20Rng::from_seed(key);
+        let mut ks1 = [0u32; BUFFER_SIZE];
+        for w in &mut ks1 {
+            *w = reference2.next_u32();
+        }
+        for &expected in &ks1[KEY_WORDS..] {
+            assert_eq!(fke.next_u32(), expected, "second epoch must re-key from words[0..8]");
+        }
+    }
+
+    /// The reduced-round variants must be deterministic and round-trip through
+    /// serialize/skip too, not just `ChaCha20RngFke`.
+    #[test]
+    fn reduced_round_variants_roundtrip() {
+        macro_rules! check {
+            ($T:ident) => {{
+                let mut a = $T::from_seed([21u8; 32]);
+                let mut b = $T::from_seed([21u8; 32]);
+                for _ in 0..200 {
+                    assert_eq!(a.next_u32(), b.next_u32());
+                }
+                a.skip(77);
+                let state = a.serialize_state();
+                let mut c = $T::deserialize_state(&state);
+                for _ in 0..100 {
+                    assert_eq!(a.next_u32(), c.next_u32());
+                }
+            }};
+        }
+        check!(ChaCha8RngFke);
+        check!(ChaCha12RngFke);
+    }
+
+    /// `fill_bytes` with a non-multiple-of-4 length consumes and erases a whole final
+    /// word, discarding its tail bytes (word-granular erasure).
+    #[test]
+    fn fill_bytes_partial_word_discards_word_tail() {
+        let mut a = ChaCha20RngFke::from_seed([31u8; 32]);
+        let mut b = ChaCha20RngFke::from_seed([31u8; 32]);
+
+        let mut three = [0u8; 3];
+        a.fill_bytes(&mut three);
+        // `b` draws the same first word; its low 3 bytes must match.
+        let w = b.next_u32().to_le_bytes();
+        assert_eq!(three, w[..3]);
+        // The 4th byte was discarded, so both are now aligned on the next word.
+        assert_eq!(a.next_u32(), b.next_u32());
+    }
+
+    /// A corrupted cursor byte must stay memory-safe (no panic/OOB) for every one of
+    /// the 256 possible values, and — for a fresh snapshot — the clamp must keep the
+    /// RNG off the zeroed key region so it resumes with real keystream.
+    #[test]
+    fn deserialize_out_of_range_cursor_is_safe() {
+        // Fresh snapshot: nothing consumed, so buffer[KEY_WORDS..] is all live keystream.
+        let rng = ChaCha20RngFke::from_seed([44u8; 32]);
+        let mut state = rng.serialize_state();
+
+        // Every cursor byte value must be safe to deserialize and draw from.
+        for bogus in 0u8..=u8::MAX {
+            state[32] = bogus;
+            let mut restored = ChaCha20RngFke::deserialize_state(&state);
+            for _ in 0..80 {
+                let _ = restored.next_u32();
+            }
+        }
+
+        // For the reviewer's demonstrated case (cursor forced to 0 on a fresh
+        // snapshot), the clamp resumes on live keystream rather than the zeroed key
+        // region, so the first words are not all zero.
+        state[32] = 0;
+        let mut restored = ChaCha20RngFke::deserialize_state(&state);
+        let words: [u32; KEY_WORDS] = core::array::from_fn(|_| restored.next_u32());
+        assert!(words.iter().any(|&w| w != 0), "clamp should skip the zeroed key region");
     }
 }
